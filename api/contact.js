@@ -1,6 +1,6 @@
 // /api/contact.js
 // Vercel Serverless (Node) handler for /api/contact
-// - instrumented logs for debugging
+// - log only fixed failure codes, never submitted data
 // - Turnstile verification
 // - Resend email sending (handles different response shapes)
 // - Invalid JSON returns 400 instead of 500
@@ -24,9 +24,9 @@ function send(res, status, body) {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.statusCode = status;
     res.end(JSON.stringify(body));
-  } catch (err) {
+  } catch {
     // if response already sent or other issues, still log
-    console.error('[send] error while sending response', err && err.stack ? err.stack : err);
+    console.error('[send] RESPONSE_FAILED');
   }
 }
 
@@ -78,7 +78,6 @@ async function parseJson(req) {
 
 // Turnstile verification
 async function verifyTurnstile(token, ip) {
-  console.log('[verifyTurnstile] start', { hasSecret: !!TURNSTILE_SECRET_KEY, tokenProvided: !!token, ip });
   if (!TURNSTILE_SECRET_KEY) return { ok: false, reason: 'NO_SECRET' };
   if (!token) return { ok: false, reason: 'NO_TOKEN' };
 
@@ -94,12 +93,10 @@ async function verifyTurnstile(token, ip) {
       body: params,
     });
     const json = await resp.json().catch(() => ({}));
-    console.log('[verifyTurnstile] resp', json);
     if (json.success) return { ok: true };
-    return { ok: false, reason: 'VERIFY_FAILED', detail: json };
-  } catch (err) {
-    console.error('[verifyTurnstile] fetch error', err && err.stack ? err.stack : err);
-    return { ok: false, reason: 'VERIFY_THROW', detail: err?.message || err };
+    return { ok: false, reason: 'VERIFY_FAILED' };
+  } catch {
+    return { ok: false, reason: 'VERIFY_THROW' };
   }
 }
 
@@ -118,7 +115,9 @@ async function sendMail(payload) {
         <p><b>姓名：</b>${esc(payload.name)}</p>
         <p><b>Email：</b>${esc(payload.email)}</p>
         <p><b>電話：</b>${esc(payload.phone || '')}</p>
+        <p><b>LINE ID：</b>${esc(String(payload.wt ?? '').trim() || '未填')}</p>
         <p><b>空間性質：</b>${esc(payload.space_type || '')}</p>
+        <p><b>空間坪數：</b>${esc(String(payload.square ?? '').trim() || '未填')}</p>
         <p><b>預算：</b>${esc(payload.budget || '')}</p>
         <p><b>需求內容：</b><br/>${esc(payload.message || '').replace(/\n/g,'<br/>')}</p>
         <hr/>
@@ -135,32 +134,20 @@ async function sendMail(payload) {
       reply_to: payload.email || undefined,
     });
 
-    // log raw response for debugging
-    console.log('[sendMail] resend response', r);
-
     // support multiple response shapes: r.id or r.data.id
     const id = (r && (r.id || (r.data && r.data.id))) || null;
     if (id) {
-      return { ok: true, id, raw: r };
+      return { ok: true, id };
     }
 
     // fallback: unknown response shape
-    return { ok: false, reason: 'RESEND_UNKNOWN_RESPONSE', detail: r };
-  } catch (e) {
-    console.error('[sendMail] error', e && e.stack ? e.stack : e);
-    return {
-      ok: false,
-      reason: 'RESEND_THROW',
-      name: e?.name || 'Error',
-      message: e?.message || 'unknown',
-      detail: e?.response?.data || e?.cause || null,
-    };
+    return { ok: false, reason: r?.error ? 'RESEND_ERROR' : 'RESEND_UNKNOWN_RESPONSE' };
+  } catch {
+    return { ok: false, reason: 'RESEND_THROW' };
   }
 }
 
 export default async function handler(req, res) {
-  console.log('[contact] invocation', { method: req.method, url: req.url, now: new Date().toISOString() });
-
   // health check: GET ?health=1
   if (req.method === 'GET' && 'health' in (req.query || {})) {
     return send(res, 200, {
@@ -186,14 +173,7 @@ export default async function handler(req, res) {
       (req.headers['x-forwarded-for']?.toString().split(',')[0].trim()) ||
       req.socket?.remoteAddress ||
       '';
-    console.log('[contact] client ip', ip);
-
-    const body = await parseJson(req).catch(err => {
-      console.error('[contact] parseJson failed', err && err.stack ? err.stack : err);
-      // rethrow so top-level catch can decide status
-      throw err;
-    });
-    console.log('[contact] parsed body', body);
+    const body = await parseJson(req);
 
     // required fields validation
     const required = ['name', 'email', 'space_type', 'budget', 'message'];
@@ -204,16 +184,15 @@ export default async function handler(req, res) {
       }
     }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.email || '')) {
-      console.warn('[contact] invalid email', { email: body.email });
+      console.warn('[contact] INVALID_EMAIL');
       return send(res, 400, { message: '請填寫有效 Email' });
     }
 
     // Turnstile: token may be in body or header
     const token = body['cf-turnstile-response'] || body['turnstile_token'] || req.headers['cf-turnstile-response'];
-    console.log('[contact] turnstile token present?', !!token);
     const verify = await verifyTurnstile(token, ip);
-    console.log('[contact] verifyTurnstile result', verify);
     if (!verify.ok) {
+      console.warn('[contact]', verify.reason);
       return send(res, 400, {
         message: '驗證失敗，請刷新後再試',
         ...(isDebug ? { debug: { turnstile: verify } } : {}),
@@ -222,36 +201,28 @@ export default async function handler(req, res) {
 
     // send email
     const mail = await sendMail({ ...body, ip });
-    console.log('[contact] sendMail result', mail);
-
-    // treat successful shapes as success (mail.ok OR mail.detail.data.id)
-    const fallbackMailId = mail.id || (mail.detail && mail.detail.data && mail.detail.data.id) || null;
-    if (!(mail.ok || fallbackMailId)) {
-      // real failure
+    if (!mail.ok) {
+      console.error('[contact]', mail.reason);
       return send(res, 500, {
         message: '寄信失敗，請稍候再試',
         ...(isDebug ? { debug: { mail } } : {}),
       });
     }
 
-    const mailId = mail.id || fallbackMailId || null;
-    console.log('[contact] about to respond 200 with id', mailId);
-    return send(res, 200, { message: '送出成功，感謝您的來信！', id: mailId });
+    return send(res, 200, { message: '送出成功，感謝您的來信！', id: mail.id });
   } catch (e) {
-    console.error('[contact] top-level error', e && e.stack ? e.stack : e);
 
     // INVALID_JSON => 400
     if (e && e.message === 'INVALID_JSON') {
       return send(res, 400, {
         message: '無效的 JSON 請求（請檢查 Content-Type 與 body 格式）',
-        ...(isDebug ? { debug: { name: e?.name, message: e?.message } } : {}),
       });
     }
 
     // other errors => 500
+    console.error('[contact] REQUEST_FAILED');
     return send(res, 500, {
       message: '伺服器錯誤，請稍後再試',
-      ...(isDebug ? { debug: { name: e?.name, message: e?.message, stack: e?.stack?.split('\n').slice(0, 10) } } : {}),
     });
   }
 }
